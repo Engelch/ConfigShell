@@ -17,5 +17,6 @@ $HOME/google-cloud-sdk/bin
 /opt/flutter/bin
 $HOME/bin
 $HOME/.local/bin
+$HOME/.gem/bin
 
 # eof
