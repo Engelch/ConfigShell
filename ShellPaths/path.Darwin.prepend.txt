@@ -1,3 +1,4 @@
+/opt/zerobrew/bin/
 /opt/homebrew/bin/
 /usr/local/homebrew/bin
 /opt/homebrew/sbin/
