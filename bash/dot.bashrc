@@ -85,8 +85,8 @@ function setAliases() {
    alias mv='mv -i'
    alias po=popd
    alias pu=pushd
-   alias rl="source ~/.bash_profile ; source ~/.bashrc"
-   alias rlDebug="debugSet; source ~/.bash_profile; debugUnset"
+   alias rl="source ~/.bash_profile ; source ~/.bashrc ; bind -f ~/.inputrc"
+   alias rlDebug="debugSet; source ~/.bash_profile; bind -f ~/.inputrc ; debugUnset"
    alias rlFull=rlDebug            # backward compatibility
    alias rm='rm -i'           # life assurance
    alias rm~=rmbak    # stopped to be realised as a script because the script is deleted by rm~ :-)
