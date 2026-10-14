@@ -53,6 +53,13 @@ function cd() {   # cd "$1" does not return to $HOME, if the 1st argument is giv
    return 0
 }
 
+function reload_fn() {
+  source ~/.bash_profile
+  source ~/.bashrc
+  bind -f ~/.inputrc
+}
+
+
 # setAliases sets the default aliases
 function setAliases() {
    # ls aliases, all others as scripts in /opt/ConfigShell/bin
@@ -85,8 +92,8 @@ function setAliases() {
    alias mv='mv -i'
    alias po=popd
    alias pu=pushd
-   alias rl="source ~/.bash_profile ; source ~/.bashrc ; bind -f ~/.inputrc"
-   alias rlDebug="debugSet; source ~/.bash_profile; bind -f ~/.inputrc ; debugUnset"
+   alias rl=reload_fn
+   alias rlDebug="debugSet; reload_fn ; debugUnset"
    alias rlFull=rlDebug            # backward compatibility
    alias rm='rm -i'           # life assurance
    alias rm~=rmbak    # stopped to be realised as a script because the script is deleted by rm~ :-)
@@ -194,7 +201,7 @@ function have()
 # load different completions for bash
 function loadCompletions() {
   debug8 "${BASH_SOURCE[0]}::${FUNCNAME[0]}" '...............................................'
-  for file in /etc/profile.d/bash_completion.sh /etc/bash_completion.d/* /opt/homebrew/share/bash-completion/completions/* ; do
+  for file in /etc/profile.d/bash_completion.sh /etc/bash_completion.d/* /opt/homebrew/share/bash-completion/completions/* /opt/zerobrew/share/bash-completion/completions/*; do
     [ -e "$file" ] && debug8 sourcing "$file" && source "$file"
   done
   $(which aws_completer &>/dev/null) && debug4 aws completion helper found && complete -C "$(which aws_completer)" aws
