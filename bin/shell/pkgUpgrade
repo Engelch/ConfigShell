@@ -30,6 +30,12 @@ function osxUpgrade() {
    brew update && brew upgrade -y $ForceInstall && brew upgrade -y $ForceInstall --cask --greedy && \
       brew autoremove && \
       brew cleanup # casks are also updated to today's brew upgrade && brew cu -ay # cu := cask upgrade
+   echo zerobrew....................................................................  1>&2
+    if command -v zb > /dev/null 2>&1 ; then
+        zb upgrade
+    else
+        echo zb not found 1>&2
+    fi
    echo Google Cloud SDK....................................................................  1>&2
    if command -v gcloud > /dev/null 2>&1 ;then
       currentGCPSDK=$(gcloud components list 2>&1 | \
