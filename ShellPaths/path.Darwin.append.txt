@@ -16,5 +16,6 @@ $HOME/Applications/RustRover.app/Contents/MacOS/
 $HOME/Applications/Rider.app/Contents/MacOS/
 $HOME/Applications/IntelliJ IDEA Ultimate.app/Contents/MacOS
 
+/opt/zerobrew/sbin
 
 # eof
