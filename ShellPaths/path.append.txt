@@ -18,5 +18,6 @@ $HOME/google-cloud-sdk/bin
 $HOME/bin
 $HOME/.local/bin
 $HOME/.gem/bin
+$HOME/.docker/bin
 
 # eof
