@@ -1,0 +1,734 @@
+#!/usr/bin/env -S bash --norc --noprofile
+# vim: set expandtab: ts=4: sw=4
+# shellcheck disable=SC2155,SC2181
+#
+# TITLE: mdWrap
+#
+# DESCRIPTION: re-wrap the prose of Markdown documents to a maximum line length,
+#              <see help function below>
+#
+# LICENSE: MIT © 2026 developed by engel-ch@outlook.com
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy of this
+# software and associated documentation files (the "Software"), to deal in the Software
+# without restriction, including without limitation the rights to use, copy, modify, merge,
+# publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+# to whom the Software is furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all copies
+# or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+# PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+# FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+# ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+#
+# CHANGELOG
+# 1.1.0
+# - several consecutive blank lines are reduced to one blank line, blank lines at the end
+#   of the document are removed (markdownlint MD012/no-multiple-blanks). Blank lines inside
+#   code blocks, HTML comments, metadata blocks and display math are kept.
+# 1.0.0
+# - initial version, based on share/bash.mini.skeleton.sh (version with gnu-getopt)
+#
+# DESIGN
+# - Pure bash, no awk/sed/fmt: the only external commands are getopt, mktemp, cmp, cat and rm.
+# - Only lines which are certainly prose are joined and re-filled. Every other line is copied
+#   as it is. Copying a line unchanged never alters the rendered document, so in doubt a line
+#   is copied.
+# - A wrapped line never starts with a word that Markdown would read as the start of a new
+#   block (-, +, *, 1., #, >, |, ...), and never ends with a backslash (hard line break).
+
+# EXIT 127
+# load functions such as errorExit, debug, debugSet
+function loadLibs() {
+    #########################################################################################
+    # ConfigShell lib 1.1 (codebase 1.0.0)
+    bashLib="/opt/ConfigShell/lib/bashlib.sh"
+    [ ! -f "$bashLib" ] && 1>&2 echo "bash-library $bashLib not found" && exit 127
+    # shellcheck source=/opt/ConfigShell/lib/bashlib.sh
+    source "$bashLib"
+}
+
+# NOEXIT
+function help() {
+    cat <<- HERE
+Synopsis:
+    $appName [ -D ] [ -w <n> ] [ <file>... ]
+    $appName [ -D ] [ -w <n> ] -i <file>...
+    $appName -h | --help
+    $appName -V | --version
+
+About:
+    Re-wrap the prose of Markdown documents, so that no line is longer than
+    80 characters (see -w). The files are read in the given order, - or no
+    file at all means stdin. The result is written to stdout, or back into
+    the files with -i.
+
+    Re-wrapped are: paragraphs, list items (bullets, numbers, task lists,
+    nested lists, further paragraphs of an item) and block quotes. Hard line
+    breaks (two trailing spaces or a trailing backslash) are kept.
+
+    Several consecutive blank lines are reduced to one blank line, and blank
+    lines at the end of the document are removed (markdownlint MD012). Blank
+    lines inside code blocks, HTML comments and metadata blocks are kept.
+
+    Copied unchanged are: headings, fenced and indented code blocks, tables
+    (pipe, grid and simple tables), HTML blocks and comments, link reference
+    and footnote definitions, YAML metadata blocks and TOML front matter,
+    thematic breaks, display math (\$\$), LaTeX environments and commands on
+    a line of their own, definition list markers, and admonitions.
+
+    A line stays longer than the limit if it cannot be broken, e.g. a long
+    URL or a heading. An inline code span stays on one line if it fits into
+    a line. A line never starts with a word that would begin a new Markdown
+    block, such as - or 1. or #.
+
+Options:
+    -D | --debug                               :- debug output for this shell-script
+    -h | --help                                :- this help
+    -i | --in-place                            :- write the result back into the files; the text is
+                                                  built in a temporary file first. A file that is
+                                                  already well formatted is not touched. Symbolic
+                                                  links and file permissions are kept.
+    -V | --version                             :- output the version number and exit 9
+    -w <n> | --width <n>                       :- maximum line length, default 80, minimum 20
+    --                                         :- pass remaining CLI elements as arguments
+
+Exit codes:
+    0    ok
+    1    invalid arguments
+    2    help was shown
+    3    invalid width
+    4    -i used together with stdin
+    5    file not found, not a plain file, or not readable
+    6    file not writable (-i)
+    7    output, temporary file (-i) or file (-i) could not be written
+    8    GNU getopt is missing
+    9    version was shown
+    127  bash library not found
+HERE
+}
+
+#########################################################################################
+# Patterns. Regular expressions are kept in variables, so that they work with all bash
+# versions since 3.2.
+
+readonly reQuote='^ {0,3}> ?'
+# shellcheck disable=SC2016
+readonly reFenceTick='^(`{3,})[^`]*$'
+readonly reFenceTilde='^(~{3,})'
+readonly reYamlStart='^---[[:space:]]*$'
+readonly reYamlEnd='^(---|\.\.\.)[[:space:]]*$'
+readonly reYamlKey='^[A-Za-z_][A-Za-z0-9_.-]*:([[:space:]]|$)'
+readonly reTomlFence='^\+\+\+[[:space:]]*$'
+readonly reHeading='^#{1,6}([[:space:]]|$)'
+readonly reSetext='^(=+|-+)[[:space:]]*$'
+readonly reHr='^((-[[:space:]]*){3,}|(\*[[:space:]]*){3,}|(_[[:space:]]*){3,})$'
+readonly reTableDelim='^\|?[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*)*\|?[[:space:]]*$'
+readonly reGridBorder='^\+[-=:+]+[[:space:]]*$'
+readonly reSimpleTable='^-{2,}([[:space:]]+-{2,})+[[:space:]]*$'
+readonly reHtmlRawOpen='^<([Pp][Rr][Ee]|[Ss][Cc][Rr][Ii][Pp][Tt]|[Ss][Tt][Yy][Ll][Ee]|[Tt][Ee][Xx][Tt][Aa][Rr][Ee][Aa])([[:space:]>]|$)'
+readonly reHtmlRawEnd='</([Pp][Rr][Ee]|[Ss][Cc][Rr][Ii][Pp][Tt]|[Ss][Tt][Yy][Ll][Ee]|[Tt][Ee][Xx][Tt][Aa][Rr][Ee][Aa])>'
+readonly reHtmlTag='^</?[A-Za-z][A-Za-z0-9-]*([[:space:]/>]|$)|^<[!?]'
+readonly reRefDef='^\[[^]]+\]:'
+readonly reLatexBegin='^\\begin\{([^}]+)\}'
+readonly reLatexCmd='^\\[A-Za-z]+\*?(\[[^]]*\]|\{[^}]*\})*[[:space:]]*$'
+# pandoc divs, MkDocs admonitions, template tags, a quote marker behind an indentation,
+# definition list markers, GitHub alerts such as [!NOTE]
+readonly reMisc='^(:::|!!!|\?\?\?|\{%|\{:|\{\{[<%]|>|[:~][[:space:]])|^\[![A-Za-z]+\][[:space:]]*$'
+readonly reListItem='^([-+*]|[0-9]{1,9}[.)])([[:space:]]|$)'
+readonly reTask='^\[[ xX]\][[:space:]]+'
+# a word matching this pattern must not become the first word of a continuation line
+readonly reNoLineStart='^([-+*=_~:]+|[0-9]{1,9}[.)]|#{1,6})$|^(>|```|~~~|\||\$\$|</?[A-Za-z][A-Za-z0-9-]*([[:space:]/>]|$)|<[!?])'
+
+#########################################################################################
+# State of the document which is currently processed, see resetState.
+
+# NOEXIT
+function resetState() {
+    lines=()                # the lines of the document
+    lineNo=0                # index of the current line
+    cr=""                   # carriage return, if the document has CRLF line endings
+    writeFailed=0           # 1 :- a line could not be written
+    blanks=0                # number of blank lines which are not written yet
+    lastCode=0              # 1 :- the last written line belongs to an indented code block
+    thisCode=0              # 1 :- the line to write belongs to an indented code block
+    mode=""                 # "" | html | table | untilStr | untilRe :- lines are copied
+    modeEnd=""              # string or regular expression ending untilStr and untilRe
+    fenceRe=""              # inside a fenced code block: pattern of the closing fence
+    fenceQDepth=0           # block quote level of this fenced code block
+    curQDepth=0             # block quote level of the previous line
+    qprefix=""; body=""; qdepth=0       # results of stripQuote
+    ewidth=0                # result of expWidth
+    cindent=0               # result of containerIndent and containerIndentFor
+    tickRun=0               # result of openTickRun
+    listContent=()          # stack of the open list items: column of their content
+    emptyItem=0             # 1 :- the previous line was a list item without content
+    inPara=0                # 1 :- a paragraph is collected
+    paraWords=()            # its words
+    paraRaw=()              # its original lines
+    paraLastN=0             # number of words of its last line
+    paraFirst=""            # prefix of its first line (quote markers, indentation, list marker)
+    paraCont=""             # prefix of its further lines
+    paraIndent=0            # column at which its content starts
+    paraQDepth=0            # its block quote level
+    paraBreak=""            # spaces | backslash :- its last line ended with a hard line break
+}
+
+#########################################################################################
+# Output
+
+# NOEXIT, write one line, keep the line ending of the document. Blank lines which were held
+# back are written first: all of them inside an indented code block, else a single one.
+function out() {
+    if (( blanks > 0 )); then
+        (( lastCode && thisCode )) || blanks=1
+        while (( blanks > 0 )); do
+            printf '%s\n' "$cr" 2>/dev/null || writeFailed=1
+            blanks=$(( blanks - 1 ))
+        done
+    fi
+    lastCode=$thisCode; thisCode=0
+    printf '%s%s\n' "$1" "$cr" 2>/dev/null || writeFailed=1
+}
+
+# NOEXIT, like out, but without trailing white space
+function outTrimmed() { out "${1%"${1##*[![:space:]]}"}"; }
+
+#########################################################################################
+# Helpers
+
+# NOEXIT, ewidth := width of $1, a tab jumps to the next multiple of 4
+function expWidth() {
+    local s=$1 i
+    if [[ $s != *$'\t'* ]]; then ewidth=${#s}; return 0; fi
+    ewidth=0
+    for (( i = 0; i < ${#s}; i++ )); do
+        if [[ ${s:i:1} == $'\t' ]]; then ewidth=$(( (ewidth / 4 + 1) * 4 )); else ewidth=$(( ewidth + 1 )); fi
+    done
+    return 0
+}
+
+# NOEXIT, split up to $2 block quote markers off the line $1 :- qprefix, body, qdepth
+function stripQuote() {
+    qprefix=""; body=$1; qdepth=0
+    while (( qdepth < $2 )) && [[ $body =~ $reQuote ]]; do
+        qprefix+=${BASH_REMATCH[0]}
+        body=${body:${#BASH_REMATCH[0]}}
+        qdepth=$(( qdepth + 1 ))
+    done
+    return 0
+}
+
+# NOEXIT, tickRun := length of the backtick run of a code span which is opened, but not
+# closed in $1, else 0
+function openTickRun() {
+    local s=$1 before run
+    tickRun=0
+    while [[ $s == *'`'* ]]; do
+        before=${s%%'`'*}
+        s=${s#*'`'}
+        run=1
+        while [[ $s == '`'* ]]; do s=${s#'`'}; run=$(( run + 1 )); done
+        if (( tickRun == 0 )); then
+            [[ $before == *\\ ]] && run=$(( run - 1 ))      # escaped backtick
+            (( run > 0 )) && tickRun=$run
+        elif (( tickRun == run )); then
+            tickRun=0
+        fi
+    done
+    return 0
+}
+
+# --- stack of the open list items
+function listReset() { listContent=(); return 0; }
+function listPush()  { listContent[${#listContent[@]}]=$1; return 0; }
+
+# NOEXIT, close all list items whose content starts right of column $1
+function listPop() {
+    local n=${#listContent[@]}
+    while (( n > 0 )) && (( listContent[n-1] > $1 )); do
+        n=$(( n - 1 ))
+        unset "listContent[$n]"
+    done
+    return 0
+}
+
+# NOEXIT, cindent := content column of the innermost open list item, else 0
+function containerIndent() {
+    local n=${#listContent[@]}
+    cindent=0
+    (( n > 0 )) && cindent=${listContent[n-1]}
+    return 0
+}
+
+# NOEXIT, cindent := content column of the innermost list item a line indented by $1 belongs to
+function containerIndentFor() {
+    local n=${#listContent[@]}
+    cindent=0
+    while (( n > 0 )); do
+        n=$(( n - 1 ))
+        if (( listContent[n] <= $1 )); then cindent=${listContent[n]}; return 0; fi
+    done
+    return 0
+}
+
+# return 0 :- a list item indented by $1 would continue an open list
+function listHasSibling() {
+    local n=${#listContent[@]}
+    (( n > 0 && listContent[n-1] > $1 ))
+}
+
+# NOEXIT, remove the innermost open list item
+function listDrop() {
+    local n=${#listContent[@]}
+    (( n > 0 )) && unset "listContent[$(( n - 1 ))]"
+    return 0
+}
+
+#########################################################################################
+# Line classification
+
+# return 0 :- the text $1 (no leading white space) starts a block which is copied unchanged.
+# If the block spans further lines, the state is set accordingly unless $2 is not empty.
+function openVerbatim() {
+    local t=$1 dry=$2 run end
+    if [[ $t =~ $reFenceTick || $t =~ $reFenceTilde ]]; then
+        if [[ -z $dry ]]; then
+            run=${BASH_REMATCH[1]}
+            fenceRe="^[[:space:]]*${run:0:1}{${#run},}[[:space:]]*\$"
+            fenceQDepth=$qdepth
+        fi
+        return 0
+    fi
+    # pipe table, pandoc line block, grid table, simple table
+    if [[ $t == '|'* || $t =~ $reGridBorder || $t =~ $reSimpleTable ]]; then
+        [[ -z $dry ]] && mode=table
+        return 0
+    fi
+    [[ $t =~ $reHeading || $t =~ $reHr ]] && return 0
+    if [[ $t == '<!--'* ]]; then
+        [[ -z $dry && ${t#'<!--'} != *'-->'* ]] && { mode=untilStr; modeEnd='-->'; }
+        return 0
+    fi
+    if [[ $t =~ $reHtmlRawOpen ]]; then
+        [[ -z $dry ]] && ! [[ $t =~ $reHtmlRawEnd ]] && { mode=untilRe; modeEnd=$reHtmlRawEnd; }
+        return 0
+    fi
+    if [[ $t =~ $reHtmlTag ]]; then
+        [[ -z $dry ]] && mode=html
+        return 0
+    fi
+    [[ $t =~ $reRefDef ]] && return 0
+    if [[ $t == '$$'* ]]; then
+        [[ -z $dry && ${t#'$$'} != *'$$'* ]] && { mode=untilStr; modeEnd='$$'; }
+        return 0
+    fi
+    if [[ $t =~ $reLatexBegin ]]; then
+        end="\\end{${BASH_REMATCH[1]}}"
+        [[ -z $dry && $t != *"$end"* ]] && { mode=untilStr; modeEnd=$end; }
+        return 0
+    fi
+    [[ $t =~ $reLatexCmd || $t =~ $reMisc ]] && return 0
+    return 1
+}
+
+# return 0 :- the current line $1 opens a metadata block (YAML front matter, pandoc YAML block
+# also inside the document, TOML front matter) which is closed later; modeEnd is set.
+function opensMetaBlock() {
+    local i
+    if [[ $1 =~ $reYamlStart ]]; then
+        modeEnd=$reYamlEnd
+        (( lineNo == 0 )) || [[ ${lines[lineNo+1]} =~ $reYamlKey ]] || return 1
+    elif (( lineNo == 0 )) && [[ $1 =~ $reTomlFence ]]; then
+        modeEnd=$reTomlFence
+    else
+        return 1
+    fi
+    for (( i = lineNo + 1; i < ${#lines[@]}; i++ )); do
+        [[ ${lines[i]} =~ $modeEnd ]] && return 0
+        # only front matter may contain blank lines
+        (( lineNo > 0 )) && [[ ${lines[i]} != *[![:space:]]* ]] && return 1
+    done
+    return 1
+}
+
+# return 0 :- the text $1 can only be the continuation of a paragraph
+function isPlainText() {
+    openVerbatim "$1" dry && return 1
+    [[ $1 =~ $reListItem || $1 =~ $reSetext ]] && return 1
+    return 0
+}
+
+#########################################################################################
+# Paragraphs
+
+# return 0 :- a line may end with the word $1 and the next line may start with the word $2
+function breakAllowed() {
+    [[ $1 == *\\ ]] && return 1
+    [[ $2 =~ $reNoLineStart ]] && return 1
+    return 0
+}
+
+# NOEXIT, write the collected words as lines of at most $width characters
+function wrapWords() {
+    local -a tok=()
+    local n=${#paraWords[@]} i=0 j k w cand prefix plen s b len line avail
+
+    # 1. the words of an inline code span stay together, if the span fits into one line
+    expWidth "$paraFirst"; plen=$ewidth
+    expWidth "$paraCont"; (( ewidth > plen )) && plen=$ewidth
+    avail=$(( width - plen ))
+    while (( i < n )); do
+        w=${paraWords[i]}
+        if [[ $w == *'`'* ]]; then
+            openTickRun "$w"
+            if (( tickRun > 0 )); then
+                cand=$w
+                for (( j = i + 1; j < n; j++ )); do
+                    cand+=" ${paraWords[j]}"
+                    (( ${#cand} > avail )) && break
+                    [[ ${paraWords[j]} == *'`'* ]] || continue
+                    openTickRun "$cand"
+                    if (( tickRun == 0 )); then w=$cand; i=$j; break; fi
+                done
+            fi
+        fi
+        tok[${#tok[@]}]=$w
+        i=$(( i + 1 ))
+    done
+
+    # 2. fill the lines
+    n=${#tok[@]}
+    prefix=$paraFirst
+    expWidth "$prefix"; plen=$ewidth
+    i=0; s=0; len=0
+    while (( i < n )); do
+        w=${tok[i]}
+        if (( i == s )); then len=$(( plen + ${#w} )); i=$(( i + 1 )); continue; fi
+        if (( len + 1 + ${#w} <= width )); then len=$(( len + 1 + ${#w} )); i=$(( i + 1 )); continue; fi
+        # the word does not fit: search the last allowed break of this line
+        b=$i
+        while (( b > s )) && ! breakAllowed "${tok[b-1]}" "${tok[b]}"; do b=$(( b - 1 )); done
+        if (( b == s )); then len=$(( len + 1 + ${#w} )); i=$(( i + 1 )); continue; fi
+        line=${tok[s]}
+        for (( k = s + 1; k < b; k++ )); do line+=" ${tok[k]}"; done
+        out "$prefix$line"
+        prefix=$paraCont
+        expWidth "$prefix"; plen=$ewidth
+        s=$b; i=$b
+    done
+    if (( s < n )); then
+        line=${tok[s]}
+        for (( k = s + 1; k < n; k++ )); do line+=" ${tok[k]}"; done
+        out "$prefix$line"
+    fi
+    return 0
+}
+
+# NOEXIT, start a paragraph: $1 prefix of the first line, $2 prefix of the further lines,
+# $3 column of the content
+function paraStart() {
+    inPara=1; paraFirst=$1; paraCont=$2; paraIndent=$3; paraQDepth=$qdepth
+    paraWords=(); paraRaw=(); paraLastN=0; paraBreak=""
+    return 0
+}
+
+# NOEXIT, add a line to the paragraph: $1 its text, $2 the original line
+function paraAdd() {
+    local text=$1 n=${#paraWords[@]} bs
+    if [[ -n $paraBreak ]]; then
+        # the previous line ended with a hard line break: write the lines up to this break
+        if (( n > 0 )); then
+            [[ $paraBreak == spaces ]] && paraWords[n-1]="${paraWords[n-1]}  "
+            wrapWords
+        fi
+        paraFirst=$paraCont; paraWords=(); paraRaw=(); paraBreak=""; n=0
+    fi
+    # shellcheck disable=SC2206       # word splitting is wanted, globbing is off
+    paraWords+=($text)
+    paraLastN=$(( ${#paraWords[@]} - n ))
+    paraRaw[${#paraRaw[@]}]=$2
+    if [[ $text == *'  ' ]]; then
+        paraBreak=spaces
+    else
+        bs=${text##*[!\\]}
+        (( ${#bs} % 2 == 1 )) && paraBreak=backslash
+    fi
+    return 0
+}
+
+# NOEXIT, write the collected paragraph re-wrapped
+function flushPara() {
+    (( inPara )) || return 0
+    (( ${#paraWords[@]} > 0 )) && wrapWords
+    inPara=0; paraWords=(); paraRaw=(); paraBreak=""
+    return 0
+}
+
+# NOEXIT, write the collected paragraph as it was
+function flushParaVerbatim() {
+    local l
+    for l in "${paraRaw[@]}"; do out "$l"; done
+    inPara=0; paraWords=(); paraRaw=(); paraBreak=""
+    return 0
+}
+
+#########################################################################################
+# The formatter
+
+# NOEXIT, process the line $1 (without its line ending)
+function processLine() {
+    local raw=$1 indentStr text indent marker rest gap content first pad header n item
+
+    # --- inside a block which ends with a marker: copy
+    case $mode in
+    untilStr) out "$raw"; [[ $raw == *"$modeEnd"* ]] && mode=""; return 0 ;;
+    untilRe)  out "$raw"; [[ $raw =~ $modeEnd ]] && mode=""; return 0 ;;
+    esac
+
+    # --- inside a fenced code block: copy
+    if [[ -n $fenceRe ]]; then
+        stripQuote "$raw" "$fenceQDepth"
+        if (( qdepth == fenceQDepth )); then
+            out "$raw"
+            [[ $body =~ $fenceRe ]] && fenceRe=""
+            return 0
+        fi
+        fenceRe=""                              # the block quote of the code block has ended
+    fi
+
+    # --- metadata block: copy
+    if (( ! inPara )) && [[ -z $mode ]] && opensMetaBlock "$raw"; then
+        listReset; curQDepth=0
+        mode=untilRe
+        out "$raw"
+        return 0
+    fi
+
+    stripQuote "$raw" 99
+
+    # --- blank line
+    if [[ $body != *[![:space:]]* ]]; then
+        flushPara
+        # a blank line is held back, see out; the empty line of a block quote (>) is written
+        if (( qdepth == 0 )); then blanks=$(( blanks + 1 )); else outTrimmed "$raw"; fi
+        [[ $mode == html || $mode == table ]] && mode=""
+        if (( qdepth != curQDepth )); then listReset; curQDepth=$qdepth; fi
+        # an empty list item followed by a blank line stays empty
+        if (( emptyItem )); then listDrop; emptyItem=0; fi
+        return 0
+    fi
+    emptyItem=0
+
+    indentStr=${body%%[![:space:]]*}
+    text=${body#"$indentStr"}
+    expWidth "$indentStr"; indent=$ewidth
+
+    # --- the block quote level changes
+    if (( qdepth != curQDepth )); then
+        if (( inPara && qdepth < paraQDepth )) && isPlainText "$text"; then
+            paraAdd "$text" "$raw"              # lazy continuation line of a quoted paragraph
+            return 0
+        fi
+        flushPara; listReset; mode=""; curQDepth=$qdepth
+    fi
+
+    # --- inside an HTML block or a table: copy
+    if [[ $mode == html ]]; then out "$raw"; return 0; fi
+    if [[ $mode == table ]]; then
+        openVerbatim "$text" ""                 # e.g. a fenced code block directly below the table
+        out "$raw"
+        return 0
+    fi
+
+    if (( inPara )); then
+        containerIndentFor "$indent"
+        # a deeply indented line cannot start a new block inside a paragraph
+        if (( indent - cindent >= 4 )); then paraAdd "$text" "$raw"; return 0; fi
+        # setext heading: the paragraph is the heading, keep it
+        if [[ $text =~ $reSetext ]] && (( indent >= paraIndent )); then
+            flushParaVerbatim; out "$raw"; return 0
+        fi
+        # table without leading pipes: the last line of the paragraph is the table header
+        n=${#paraRaw[@]}
+        if (( n > 0 )) && [[ ( $text == *'|'* && $text =~ $reTableDelim ) || $text =~ $reSimpleTable ]]; then
+            header=${paraRaw[n-1]}
+            while (( paraLastN > 0 )); do
+                unset "paraWords[$(( ${#paraWords[@]} - 1 ))]"
+                paraLastN=$(( paraLastN - 1 ))
+            done
+            paraBreak=""
+            flushPara; listPop "$indent"
+            out "$header"; out "$raw"
+            mode=table
+            return 0
+        fi
+    else
+        listPop "$indent"; containerIndent
+        # indented code block
+        if (( indent - cindent >= 4 )); then thisCode=1; out "$raw"; return 0; fi
+    fi
+
+    # --- blocks which are copied
+    if openVerbatim "$text" ""; then
+        flushPara; listPop "$indent"
+        out "$raw"
+        return 0
+    fi
+
+    # --- list item
+    if [[ $text =~ $reListItem ]]; then
+        marker=${BASH_REMATCH[1]}
+        rest=${text:${#marker}}
+        item=1
+        # inside a paragraph only number 1 can start a new numbered list: "... in the year\n2023. ..."
+        if (( inPara )) && [[ $marker == [0-9]* && $rest == *[![:space:]]* ]] \
+            && (( 10#${marker%?} != 1 )) && ! listHasSibling "$indent"; then
+            item=0
+        fi
+        if (( item )); then
+            flushPara; listPop "$indent"
+            gap=${rest%%[![:space:]]*}
+            rest=${rest#"$gap"}
+            expWidth "$indentStr$marker$gap"; content=$ewidth
+            # empty item, or the item starts with an indented code block
+            if [[ -z $rest ]] || (( content - indent - ${#marker} >= 5 )); then
+                listPush $(( indent + ${#marker} + 1 ))
+                [[ -z $rest ]] && emptyItem=1
+                out "$raw"
+                return 0
+            fi
+            listPush "$content"
+            # the item starts with a block which is copied, or with a further list item
+            if openVerbatim "$rest" "" || [[ $rest =~ $reListItem ]]; then out "$raw"; return 0; fi
+            first="$qprefix$indentStr$marker$gap"
+            if [[ $rest =~ $reTask ]]; then     # the checkbox of a task stays on the first line
+                first+=${BASH_REMATCH[0]}
+                rest=${rest:${#BASH_REMATCH[0]}}
+                if [[ -z $rest ]]; then out "$raw"; return 0; fi
+            fi
+            printf -v pad '%*s' $(( content - indent )) ''
+            paraStart "$first" "$qprefix$indentStr$pad" "$content"
+            paraAdd "$rest" "$raw"
+            return 0
+        fi
+    fi
+
+    # --- prose
+    (( inPara )) || paraStart "$qprefix$indentStr" "$qprefix$indentStr" "$cindent"
+    paraAdd "$text" "$raw"
+    return 0
+}
+
+# NOEXIT, re-wrap the Markdown document of stdin to stdout, return 1 :- output not written
+function reflow() {
+    local line
+    resetState
+    while IFS= read -r line || [[ -n $line ]]; do
+        if (( ${#lines[@]} == 0 )) && [[ $line == *$'\r' ]]; then cr=$'\r'; fi
+        lines[${#lines[@]}]=${line%$'\r'}
+    done
+    for (( lineNo = 0; lineNo < ${#lines[@]}; lineNo++ )); do
+        processLine "${lines[lineNo]}"
+    done
+    flushPara
+    return "$writeFailed"
+}
+
+# NOEXIT, the line length is counted in characters, this requires a UTF-8 locale
+function ensureUtf8() {
+    local probe=$'\xc3\xa4' loc hadAll=${LC_ALL+set} oldAll=${LC_ALL-}
+    (( ${#probe} == 1 )) && return 0
+    for loc in C.UTF-8 en_US.UTF-8; do
+        { LC_ALL=$loc; } 2>/dev/null
+        if (( ${#probe} == 1 )); then debug locale set to "$loc"; return 0; fi
+    done
+    if [[ -n $hadAll ]]; then LC_ALL=$oldAll; else unset LC_ALL; fi
+    debug no UTF-8 locale found, the line length is counted in bytes
+    return 0
+}
+
+# EXIT 1..
+function main() {
+    loadLibs
+    readonly appVersion="1.1.0"
+    readonly appName="$(basename "$0")"
+    local inPlace="" file kept
+    width=80
+    tmpFile=""
+
+    # EXIT 8, OSX requires gnu-getopt
+    getopt -T &>/dev/null
+    [[ $? -ne 4 ]] && errorExit 8 "GNU getopt is required (OSX: gnu-getopt must precede /usr/bin in PATH)"
+
+    # Options w/ an argument have a colon (:) after the option
+    VALID_ARGS=$(getopt -o DVhiw: --long debug,help,version,in-place,width: -- "$@")
+    if [[ $? -ne 0 ]]; then { 1>&2 echo ERROR invalid arguments; exit 1; }; fi
+    eval set -- "$VALID_ARGS"
+
+    while true; do
+        case "$1" in
+        -D|--debug) debugSet; debug Debug enabled. ; shift
+            debug appVersion:"$appVersion"
+            debug appName:"$appName"
+            ;;
+        -h|--help)  help ; exit 2 ;;
+        -i|--in-place) inPlace=TRUE ; shift ;;
+        -V|--version) echo $appVersion 1>&2 ; exit 9 ;;
+        -w|--width) width="$2" ; shift 2 ;;
+        --) shift; break ;;
+        esac
+    done
+
+    # do the main tasks
+    IFS=$' \t\n'
+    ensureUtf8
+    set -f                                      # no globbing, the words of the text are split unquoted
+    debug width:"$width" inPlace:"$inPlace" files:"$*"
+    [[ $width =~ ^[0-9]{1,5}$ ]] || errorExit 3 "width is not a number: $width"
+    width=$(( 10#$width ))
+    (( width >= 20 )) || errorExit 3 "width must be 20 or more: $width"
+
+    if [[ -n $inPlace ]]; then
+        [[ $# -eq 0 ]] && errorExit 4 "-i requires at least one file, stdin cannot be changed in place"
+    fi
+    for file in "$@"; do
+        if [[ $file == - ]]; then
+            [[ -n $inPlace ]] && errorExit 4 "-i cannot be used together with stdin (-)"
+            continue
+        fi
+        [[ -f $file && -r $file ]] || errorExit 5 "file not found, not a plain file, or not readable: $file"
+        [[ -z $inPlace || -w $file ]] || errorExit 6 "file not writable: $file"
+    done
+
+    if [[ -n $inPlace ]]; then
+        tmpFile=$(mktemp "${TMPDIR:-/tmp}/$appName.XXXXXXXX") || errorExit 7 "temporary file could not be created"
+        trap '[[ -n $tmpFile ]] && rm -f "$tmpFile"' EXIT
+        for file in "$@"; do
+            # the file is only touched after its complete new content is in the temporary file
+            reflow < "$file" > "$tmpFile" || errorExit 7 "temporary file could not be written: $tmpFile"
+            if cmp -s -- "$tmpFile" "$file"; then debug unchanged:"$file"; continue; fi
+            debug rewriting:"$file"
+            # The content is copied into the existing file, the temporary file is not moved
+            # over it: owner, permissions, hard and symbolic links of the file are kept.
+            if ! cat "$tmpFile" > "$file"; then
+                kept=$tmpFile; tmpFile=""       # keep the result
+                errorExit 7 "file could not be rewritten: $file, the re-wrapped text is in $kept"
+            fi
+        done
+    elif [[ $# -eq 0 ]]; then
+        reflow || errorExit 7 "output could not be written"
+    else
+        for file in "$@"; do
+            if [[ $file == - ]]; then reflow; else reflow < "$file"; fi || errorExit 7 "output could not be written"
+        done
+    fi
+    return 0
+}
+
+main "$@"
+
+# EOF
