@@ -1,0 +1,120 @@
+#!/usr/bin/env -S bash --norc --noprofile
+# vim: set expandtab: ts=4: sw=4
+# shellcheck disable=SC2155
+#
+# TITLE: rgf
+#
+# DESCRIPTION: search file names with ripgrep: rg --files | rg [<options>] <pattern>,
+#              <see help function below>
+#
+# LICENSE: MIT © 2026 developed by engel-ch@outlook.com
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy of this
+# software and associated documentation files (the "Software"), to deal in the Software
+# without restriction, including without limitation the rights to use, copy, modify, merge,
+# publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+# to whom the Software is furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all copies
+# or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+# PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+# FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+# ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+#
+# CHANGELOG
+# 1.0.0
+# - initial version, based on share/bash.mini.skeleton.sh
+#
+# DESIGN
+# - GNU getopt from the skeleton is not used: it would reject the rg options which must be
+#   passed through unchanged. Instead, the arguments are scanned by hand. Only -D/--debug,
+#   -h/--help and -V/--version are taken by rgf, everything else goes to the 2nd rg.
+# - After -- nothing is interpreted any more; -- and the rest are passed to the 2nd rg,
+#   so rg sees -- too (e.g. rgf -- -h searches for file names containing -h).
+
+# EXIT 127
+# load functions such as errorExit, debug, debugSet
+function loadLibs() {
+    #########################################################################################
+    # ConfigShell lib 1.1 (codebase 1.0.0)
+    bashLib="/opt/ConfigShell/lib/bashlib.sh"
+    [ ! -f "$bashLib" ] && 1>&2 echo "bash-library $bashLib not found" && exit 127
+    # shellcheck source=/opt/ConfigShell/lib/bashlib.sh
+    source "$bashLib"
+}
+
+# NOEXIT
+function help() {
+    cat <<- HERE
+Synopsis:
+    $appName [ -D | --debug ] [ <rg-options> ] [ -- ] <pattern>
+    $appName -h | --help
+    $appName -V | --version
+
+About:
+    Search the names of the files below the current directory with ripgrep.
+    The call
+        $appName [ <rg-options> ] <pattern>
+    executes
+        rg --files | rg [ <rg-options> ] <pattern>
+    so all options and the pattern are for the 2nd rg in the pipeline.
+    The file list of the 1st rg follows rg's defaults: hidden files and
+    files ignored by .gitignore & co are not listed.
+
+Examples:
+    $appName -i engel           :- rg --files | rg -i engel
+    $appName -F 'a.b'           :- fixed string instead of a regular expression
+    $appName -v test            :- all file names not containing test
+    $appName -- -h              :- file names containing -h
+
+Options:
+    -D | --debug                               :- debug output for this shell-script
+    -h | --help                                :- this help
+    -V | --version                             :- output the version number and exit 9
+    --                                         :- pass remaining CLI elements unchanged to the 2nd rg
+    all other options                          :- passed to the 2nd rg
+
+Exit codes:
+    0    at least one file name matched
+    1    no file name matched, or no pattern given
+    2    help was shown, or the 2nd rg reported an error
+    3    rg not found
+    9    version was shown
+    127  bash library not found
+HERE
+}
+
+
+# EXIT 1..
+function main() {
+    loadLibs
+    readonly appVersion="1.0.0"
+    readonly appName="$(basename "$0")"
+    local -a rgArgs=()
+
+    # Options are scanned by hand, see DESIGN above
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -D|--debug) debugSet; debug Debug enabled. ; shift
+            debug appVersion:"$appVersion"
+            debug appName:"$appName"
+            ;;
+        -h|--help)  help ; exit 2 ;;
+        -V|--version) echo $appVersion 1>&2 ; exit 9 ;;
+        --) rgArgs+=("$@"); break ;;
+        *)  rgArgs+=("$1"); shift ;;
+        esac
+    done
+
+    # do the main tasks
+    command -v rg &>/dev/null || errorExit 3 "rg (ripgrep) not found"
+    [ ${#rgArgs[@]} -eq 0 ] && errorExit 1 "pattern missing, see $appName --help"
+    debug "executing: rg --files | rg ${rgArgs[*]}"
+    rg --files | rg "${rgArgs[@]}"
+    exit "${PIPESTATUS[1]}"
+}
+
+main "$@"

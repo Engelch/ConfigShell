@@ -9,6 +9,7 @@
 - [Last Upgrade](#last-upgrade)
 - [About](#about)
 - [Changelog / Release Notes](#changelog--release-notes)
+    - [261122 mdWrap, jwt-show.sh, rgf](#261122-mdwrap-jwt-showsh-rgf)
     - [260416](#260416)
     - [260413](#260413)
     - [260403](#260403)
@@ -51,7 +52,7 @@
 
 ## Last Upgrade
 
-3rd April 2026
+22nd November 2026
 
 ## About
 
@@ -65,6 +66,29 @@ still on SunOS, Ultrix, Xenix, and Microport UNIX. Some of you might still
 remember...
 
 ## Changelog / Release Notes
+
+### 261122 mdWrap, jwt-show.sh, rgf
+
+- `mdWrap` 1.1.0 new command to re-wrap the prose of Markdown files to a
+maximum line length (default 80, `-w <n>`). Paragraphs, list items and block
+quotes are re-filled; headings, code blocks, tables, HTML, front matter and
+math are copied unchanged. Multiple blank lines are reduced to one
+(markdownlint MD012). `-i` writes back into the files and leaves files that
+are already well formatted untouched. Pure bash, requires GNU getopt.
+    - Example: `mdWrap -i README.md`
+- `jwt-show.sh` 1.2.0 new script to decode JWTs from files or stdin and show
+header and payload via `jq`, plus `iat`, `nbf` and `exp` as readable UTC
+timestamps with an `expired` flag (`-r` omits them). A leading `Bearer` is
+accepted.
+    - `-p <keyfile>` verifies the signature against a public key or X.509
+    certificate (PEM or DER) for RS*, PS*, ES* and EdDSA. HS* and unsigned
+    tokens are reported as not verified. Claims and the certificate itself
+    are not checked.
+    - Without `-p` the signature is not verified.
+- `rgf` 1.0.0 new command to search file names with ripgrep. `rgf [opts]
+<pattern>` runs `rg --files | rg [opts] <pattern>`, so rg options such as
+`-i`, `-F` or `-v` work as usual. Hidden and git-ignored files are skipped,
+as with `rg --files`.
 
 ### 260416
 
