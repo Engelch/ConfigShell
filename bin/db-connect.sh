@@ -1,1 +1,1 @@
-/opt/ConfigShell/bin/dbms/db-connect.sh
+dbms/db-connect.sh

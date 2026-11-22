@@ -133,7 +133,7 @@ function main() {
          done
 
 # The following lines have been added by Docker Desktop to enable Docker CLI completions.
-        [ -f $HOME/.docker/completions ] && fpath=(/Users/engelch/.docker/completions $fpath) && \
+        [ -f $HOME/.docker/completions ] && fpath=($HOME/.docker/completions $fpath) && \
           autoload -Uz compinit && compinit
          debug end zshrc interactive
          ;;
