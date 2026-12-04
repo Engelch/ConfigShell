@@ -9,6 +9,7 @@
 - [Last Upgrade](#last-upgrade)
 - [About](#about)
 - [Changelog / Release Notes](#changelog--release-notes)
+    - [261204 scan, pdf-interleave](#261204-scan-pdf-interleave)
     - [261122 mdWrap, jwt-show.sh, rgf](#261122-mdwrap-jwt-showsh-rgf)
     - [260416](#260416)
     - [260413](#260413)
@@ -36,6 +37,7 @@
 - [Benefits of ConfigShell](#benefits-of-configshell)
     - [Daily Use Support](#daily-use-support)
     - [Documentation Support](#documentation-support)
+    - [Scanning Support](#scanning-support)
     - [Development Support](#development-support)
     - [ConfigLinux](#configlinux)
     - [ConfigDarwin](#configdarwin)
@@ -52,7 +54,7 @@
 
 ## Last Upgrade
 
-22nd November 2026
+4th December 2026
 
 ## About
 
@@ -66,6 +68,28 @@ still on SunOS, Ultrix, Xenix, and Microport UNIX. Some of you might still
 remember...
 
 ## Changelog / Release Notes
+
+### 261204 scan, pdf-interleave
+
+- `scan` 1.1.0 new command to scan from any AirScan (eSCL) network scanner,
+straight from the shell. No driver, no GUI and no vendor software are needed;
+`curl` is enough. Runs on macOS and Linux (Fedora, Debian).
+    - `scan -l` lists the scanners found in the network.
+    - Flatbed, document feeder (`-a`) and duplex (`-d`); output as PDF, PNG or
+    JPEG.
+    - Every page is saved as it arrives, and existing files are never
+    overwritten.
+    - Linux needs `avahi-browse` to find scanners (Debian: `avahi-utils`,
+    Fedora: `avahi-tools`).
+    - Example: `scan -a contract.pdf` turns the stack in the feeder into one
+    PDF.
+- `pdf-interleave` 1.0.0 new command to make double-sided documents with a
+single-sided feeder: scan the fronts, turn the stack over, scan the backs. The
+back sides are put into reading order behind their front sides, and the page
+counts are checked. The result is a new file; the two scans stay untouched.
+Uses `qpdf`, `pdftk` or poppler if installed, otherwise PDFKit on macOS.
+    - Example: `pdf-interleave fronts.pdf backs.pdf document.pdf`
+- Both are plain shell scripts under the MIT license.
 
 ### 261122 mdWrap, jwt-show.sh, rgf
 
@@ -264,6 +288,14 @@ sub-modules may also contain binaries.
    GPL](https://github.com/zsh-users/zsh/blob/master/LICENCE)
 
 ### Documentation Support
+
+### Scanning Support
+
+Put the paper into the scanner and type one command. `scan` talks to AirScan
+(eSCL) network scanners directly, so there is no driver and no scanner
+application to install, and it behaves the same on macOS and Linux.
+`pdf-interleave` turns two single-sided passes through the feeder into one
+correctly ordered, double-sided PDF.
 
 ### Development Support
 

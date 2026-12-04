@@ -1,0 +1,662 @@
+#!/bin/sh
+#
+# scan - scan from a network scanner, no driver and no GUI.
+# Runs on macOS and on Linux (Fedora, Debian, ...).
+#
+# Speaks eSCL (AirScan / AirPrint scanning) over HTTP with curl.
+#
+#                       macOS (all built in)     Linux
+#   find scanners       dns-sd                   avahi-browse
+#   join / count PDF    PDFKit via osascript     qpdf, poppler-utils or ghostscript
+#   JPEG -> PNG/PDF     sips                     ImageMagick, GraphicsMagick,
+#                                                img2pdf or netpbm
+#
+# Only curl and the scanner search are needed for a plain scan; the other
+# tools come into play when the scanner sends a PDF page by page (join) or
+# cannot produce the wanted format itself (convert).
+#
+# Every page is written to disk as soon as the scanner delivers it.  If
+# anything fails afterwards, the pages are kept in "<output>.pages/".
+
+# SPDX-License-Identifier: MIT
+#
+# Copyright (c) 2026 Christian ENGEL
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+VERSION=1.1.0
+PROG=${0##*/}
+set -u
+
+BROWSE_SECS=${SCAN_BROWSE_SECS:-3}   # how long to listen for scanners
+TAB=$(printf '\t')
+
+usage() {
+    cat <<EOF
+usage: $PROG [options] [output-file]
+       $PROG -l | --list
+       $PROG -V | --version
+
+Scan a document from a network (eSCL/AirScan) scanner.
+
+  -a, --adf            use the document feeder (default: flatbed)
+  -d, --duplex         scan both sides in the feeder (implies -a)
+  -f, --format FMT     pdf, png or jpeg (default: from output-file, else pdf)
+  -o, --output FILE    output file (default: scan-YYYYmmdd-HHMMSS.FMT)
+  -r, --resolution N   dpi (default: 300)
+  -m, --mode MODE      color, gray or bw (default: color)
+  -p, --paper SIZE     a4, letter, legal or max (default: a4)
+  -s, --scanner NAME   pick a scanner by (part of) its name
+  -u, --url URL        skip discovery, e.g. http://printer.local/eSCL
+                       (also read from \$SCAN_URL)
+  -l, --list           list the scanners found in the network
+  -V, --version        print the version and exit with status 1
+  -h, --help           this text
+
+A PDF holds all pages.  PNG and JPEG give one file per page; with more
+than one page they are numbered: name-001.png, name-002.png, ...
+EOF
+}
+
+die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+note() { printf '%s\n' "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# --- http -------------------------------------------------------------------
+
+BASE=
+http() {
+    case $BASE in
+        https:*) curl -k -sS --connect-timeout 10 "$@" ;;   # scanners use self-signed certificates
+        *)       curl -sS --connect-timeout 10 "$@" ;;
+    esac
+}
+
+# --- tiny xml helpers (namespace prefixes are stripped first) -----------------
+
+flat() { tr -d '\r\n' | sed -e 's/<\(\/\{0,1\}\)[A-Za-z0-9_]*:/<\1/g'; }
+
+# section FILE TAG  -> text between <TAG> and </TAG>
+section() {
+    awk -v t="$2" '{
+        s = index($0, "<" t ">"); if (!s) exit
+        r = substr($0, s); e = index(r, "</" t ">")
+        if (e) print substr(r, 1, e - 1)
+    }' "$1"
+}
+
+# values TAG  (stdin) -> every value of <TAG>, one per line
+values() { grep -o "<$1>[^<]*" | sed -e 's/^<[^>]*>//'; }
+first()  { values "$1" | head -n 1; }
+
+# --- discovery --------------------------------------------------------------
+
+# resolve NAME TYPE -> "host port rs"
+resolve() {
+    r_out="$TMP/resolve"
+    : >"$r_out"
+    dns-sd -L "$1" "$2" local. >"$r_out" 2>/dev/null </dev/null &
+    r_pid=$!
+    r_i=0
+    while [ "$r_i" -lt 25 ]; do
+        grep -q 'can be reached at' "$r_out" && break
+        sleep 0.2
+        r_i=$((r_i + 1))
+    done
+    sleep 0.3                                    # let the TXT record arrive
+    kill "$r_pid" 2>/dev/null
+    wait "$r_pid" 2>/dev/null
+
+    r_hp=$(sed -n 's/.* can be reached at \(.*\):\([0-9][0-9]*\) (interface.*/\1 \2/p' "$r_out" | head -n 1)
+    [ -n "$r_hp" ] || return 1
+    r_host=${r_hp% *}
+    r_port=${r_hp##* }
+    r_host=${r_host%.}
+    r_rs=$(sed -n 's/.*[[:space:]]rs=\([^[:space:]]*\).*/\1/p' "$r_out" | head -n 1)
+    r_rs=${r_rs#/}
+    r_rs=${r_rs%/}
+    printf '%s %s %s\n' "$r_host" "$r_port" "${r_rs:-eSCL}"
+}
+
+# discover_dnssd -> "name<TAB>url" per scanner (macOS)
+discover_dnssd() {
+    d_pids=
+    for d_type in _uscan._tcp _uscans._tcp; do
+        dns-sd -B "$d_type" local. >"$TMP/browse.$d_type" 2>/dev/null </dev/null &
+        d_pids="$d_pids $!"
+    done
+    sleep "$BROWSE_SECS"
+    # shellcheck disable=SC2086
+    kill $d_pids 2>/dev/null
+    # shellcheck disable=SC2086
+    wait $d_pids 2>/dev/null
+
+    : >"$TMP/seen"
+    for d_type in _uscan._tcp _uscans._tcp; do       # plain http first
+        case $d_type in _uscans.*) d_scheme=https ;; *) d_scheme=http ;; esac
+        awk '$2 == "Add" { sub(/^.*_tcp\.[ \t]+/, ""); print }' "$TMP/browse.$d_type" |
+            sort -u >"$TMP/names"
+        while IFS= read -r d_name; do
+            [ -n "$d_name" ] || continue
+            grep -q -x -F -- "$d_name" "$TMP/seen" && continue
+            d_res=$(resolve "$d_name" "$d_type") || continue
+            printf '%s\n' "$d_name" >>"$TMP/seen"
+            # shellcheck disable=SC2086
+            set -- $d_res
+            printf '%s\t%s://%s:%s/%s\n' "$d_name" "$d_scheme" "$1" "$2" "$3"
+        done <"$TMP/names"
+    done
+}
+
+# discover_avahi -> "name<TAB>url" per scanner (Linux)
+# avahi-browse -p prints  =;if;proto;name;type;domain;host;address;port;txt
+discover_avahi() {
+    : >"$TMP/err"
+    for d_type in _uscan._tcp _uscans._tcp; do
+        case $d_type in _uscans.*) d_scheme=https ;; *) d_scheme=http ;; esac
+        avahi-browse -rtpk "$d_type" 2>>"$TMP/err" </dev/null |
+            LC_ALL=C awk -F';' -v scheme="$d_scheme" '
+                function unesc(s,    out) {       # \032 -> space, \. -> .
+                    out = ""
+                    while (match(s, /\\[0-9][0-9][0-9]/)) {
+                        out = out substr(s, 1, RSTART - 1) sprintf("%c", substr(s, RSTART + 1, 3) + 0)
+                        s = substr(s, RSTART + RLENGTH)
+                    }
+                    s = out s
+                    gsub(/\\\./, ".", s)
+                    return s
+                }
+                $1 == "=" && $9 != "" {
+                    rs = "eSCL"
+                    if (match($0, /"rs=[^"]*"/)) {
+                        rs = substr($0, RSTART + 4, RLENGTH - 5)
+                        gsub(/^\/+|\/+$/, "", rs)
+                        if (rs == "") rs = "eSCL"
+                    }
+                    # an IPv4 address needs no mDNS resolver; a link-local
+                    # IPv6 address would need a zone, so take the name there
+                    if ($3 == "IPv4") { rank = 0; target = $8 } else { rank = 1; target = $7 }
+                    printf "%d\t%s\t%s://%s:%s/%s\n", rank, unesc($4), scheme, target, $9, rs
+                }'
+    done | LC_ALL=C sort | awk -F'\t' '!seen[$2]++ { print $2 "\t" $3 }' >"$TMP/found"
+    if [ ! -s "$TMP/found" ] && [ -s "$TMP/err" ]; then
+        die "avahi-browse: $(head -n 1 "$TMP/err") (is avahi-daemon running?)"
+    fi
+    cat "$TMP/found"
+}
+
+# discover -> "name<TAB>url" per scanner
+discover() {
+    if [ "$(uname -s)" != Darwin ] && have avahi-browse; then
+        discover_avahi
+    elif have dns-sd; then
+        discover_dnssd
+    else
+        die "cannot search the network: avahi-browse is missing (Debian: avahi-utils, Fedora: avahi-tools) - or give the scanner with -u URL"
+    fi
+}
+
+load_caps() {
+    http --max-time 20 "$BASE/ScannerCapabilities" 2>"$TMP/err" | flat >"$TMP/caps"
+    grep -q '<ScannerCapabilities' "$TMP/caps" ||
+        die "no eSCL answer from $BASE $(head -n 1 "$TMP/err")"
+}
+
+cmd_list() {
+    discover >"$TMP/scanners"
+    if [ ! -s "$TMP/scanners" ]; then
+        note "no scanner found"
+        exit 2
+    fi
+    while IFS="$TAB" read -r l_name l_url; do
+        BASE=$l_url
+        printf '%s\n  url:      %s\n' "$l_name" "$l_url"
+        http --max-time 10 "$BASE/ScannerCapabilities" 2>/dev/null | flat >"$TMP/caps"
+        if grep -q '<ScannerCapabilities' "$TMP/caps"; then
+            l_model=$(first MakeAndModel <"$TMP/caps")
+            l_src=
+            grep -q '<Platen>' "$TMP/caps" && l_src="flatbed"
+            grep -q '<Adf>' "$TMP/caps" && l_src="${l_src:+$l_src, }feeder"
+            grep -q -e '<AdfDuplexInputCaps>' -e '<AdfOption>Duplex<' "$TMP/caps" && l_src="$l_src, duplex"
+            l_fmt=$(grep -o '<DocumentFormat[Ext]*>[^<]*' "$TMP/caps" | sed -e 's/.*>//' -e 's/.*\///' |
+                sort -u | tr '\n' ' ')
+            [ -n "$l_model" ] && printf '  model:    %s\n' "$l_model"
+            printf '  sources:  %s\n  formats:  %s\n' "${l_src:-unknown}" "$l_fmt"
+        else
+            printf '  (did not answer)\n'
+        fi
+    done <"$TMP/scanners"
+}
+
+pick_scanner() {
+    if [ -n "$URL" ]; then
+        BASE=${URL%/}
+        return
+    fi
+    note "looking for scanners ..."
+    discover >"$TMP/scanners"
+    [ -s "$TMP/scanners" ] || die "no scanner found (try '$PROG -l', or give one with -u URL)"
+    if [ -n "$SCANNER" ]; then
+        p_line=$(grep -i -F -- "$SCANNER" "$TMP/scanners" | head -n 1)
+        [ -n "$p_line" ] || die "no scanner matches '$SCANNER' (see '$PROG -l')"
+    else
+        p_line=$(head -n 1 "$TMP/scanners")
+        [ "$(grep -c '' "$TMP/scanners")" -gt 1 ] &&
+            note "several scanners found, taking the first (choose with -s)"
+    fi
+    BASE=${p_line##*"$TAB"}
+    note "scanner: ${p_line%%"$TAB"*}"
+}
+
+# --- pdf --------------------------------------------------------------------
+
+# pdf_pages FILE -> number of pages, or nothing if it cannot be determined
+pdf_pages() {
+    p_n=
+    if have osascript; then
+        cat >"$TMP/count.js" <<'EOF'
+ObjC.import('Quartz');
+function run(argv) {
+    var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0]));
+    return String(doc.pageCount);
+}
+EOF
+        p_n=$(osascript -l JavaScript "$TMP/count.js" "$1" 2>/dev/null)
+    fi
+    case $p_n in '' | *[!0-9]*) p_n= ;; esac
+    if [ -z "$p_n" ] && have qpdf; then p_n=$(qpdf --show-npages "$1" 2>/dev/null); fi
+    if [ -z "$p_n" ] && have pdfinfo; then
+        p_n=$(pdfinfo "$1" 2>/dev/null | sed -n 's/^Pages:[[:space:]]*//p')
+    fi
+    case $p_n in '' | *[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$p_n"
+}
+
+# merge_pdf OUT IN...
+merge_pdf() {
+    m_out=$1
+    shift
+    if have osascript; then
+        cat >"$TMP/merge.js" <<'EOF'
+ObjC.import('Quartz');
+function run(argv) {
+    var out = $.PDFDocument.alloc.init;
+    for (var i = 1; i < argv.length; i++) {
+        var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[i]));
+        var n = 0;
+        try { n = doc.pageCount; } catch (e) { n = 0; }
+        if (!n) { throw new Error('cannot read ' + argv[i]); }
+        for (var p = 0; p < n; p++) {
+            out.insertPageAtIndex(doc.pageAtIndex(p), out.pageCount);
+        }
+    }
+    if (!out.writeToFile(argv[0])) { throw new Error('cannot write ' + argv[0]); }
+}
+EOF
+        if osascript -l JavaScript "$TMP/merge.js" "$m_out" "$@" >/dev/null 2>"$TMP/err" &&
+            [ -s "$m_out" ]; then
+            return 0
+        fi
+        note "PDFKit merge failed: $(head -n 1 "$TMP/err")"
+    fi
+    if have qpdf && qpdf --empty --pages "$@" -- "$m_out" 2>/dev/null && [ -s "$m_out" ]; then
+        return 0
+    fi
+    if have pdfunite && pdfunite "$@" "$m_out" 2>/dev/null && [ -s "$m_out" ]; then
+        return 0
+    fi
+    if have gs && gs -q -dNOPAUSE -dBATCH -dSAFER -sDEVICE=pdfwrite -sOutputFile="$m_out" "$@" \
+        >/dev/null 2>&1 && [ -s "$m_out" ]; then
+        return 0
+    fi
+    rm -f "$m_out"
+    return 1
+}
+
+# --- image conversion -------------------------------------------------------
+
+# converter FMT -> the tool that turns a JPEG into FMT (png or pdf)
+converter() {
+    for c_tool in sips img2pdf magick convert gm; do
+        if [ "$c_tool" = img2pdf ] && [ "$1" != pdf ]; then continue; fi
+        if have "$c_tool"; then
+            echo "$c_tool"
+            return 0
+        fi
+    done
+    if [ "$1" = png ] && have jpegtopnm && have pnmtopng; then
+        echo netpbm
+        return 0
+    fi
+    return 1
+}
+
+# convert_page TOOL FMT IN OUT
+convert_page() {
+    case $1 in
+        sips) sips -s format "$2" "$3" --out "$4" >/dev/null ;;
+        img2pdf) img2pdf -o "$4" "$3" ;;
+        magick) magick "$3" "$4" ;;
+        convert) convert "$3" "$4" ;;
+        gm) gm convert "$3" "$4" ;;
+        netpbm) jpegtopnm "$3" 2>/dev/null | pnmtopng >"$4" ;;
+    esac && [ -s "$4" ]
+}
+
+# --- cleanup ----------------------------------------------------------------
+
+TMP=
+JOB=
+NPAGES=0
+DONE=0
+OUT=
+
+cleanup() {
+    trap - EXIT INT TERM
+    [ -n "$JOB" ] && http --max-time 5 -o /dev/null -X DELETE "$JOB" 2>/dev/null
+    if [ "$NPAGES" -gt 0 ] && [ "$DONE" -ne 1 ]; then
+        c_keep="${OUT%.*}.pages"
+        if mv "$TMP/pages" "$c_keep" 2>/dev/null; then
+            note "not finished - what was scanned so far is kept in $c_keep/"
+        else
+            note "not finished - what was scanned so far is kept in $TMP/pages/"
+            return
+        fi
+    fi
+    [ -n "$TMP" ] && rm -rf "$TMP"
+}
+
+# --- arguments --------------------------------------------------------------
+
+ACTION=scan
+ADF=0
+DUPLEX=0
+FORMAT=
+RES=300
+MODE=color
+PAPER=a4
+SCANNER=
+URL=${SCAN_URL:-}
+
+need() { [ $# -ge 2 ] || die "option $1 needs a value"; }
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        -V | --version) printf '%s %s\n' "$PROG" "$VERSION"; exit 1 ;;
+        -h | --help) usage; exit 0 ;;
+        -l | --list) ACTION=list ;;
+        -a | --adf | --feeder) ADF=1 ;;
+        -d | --duplex) ADF=1; DUPLEX=1 ;;
+        -f | --format) need "$@"; FORMAT=$2; shift ;;
+        -o | --output) need "$@"; OUT=$2; shift ;;
+        -r | --resolution) need "$@"; RES=$2; shift ;;
+        -m | --mode) need "$@"; MODE=$2; shift ;;
+        -p | --paper) need "$@"; PAPER=$2; shift ;;
+        -s | --scanner) need "$@"; SCANNER=$2; shift ;;
+        -u | --url) need "$@"; URL=$2; shift ;;
+        --) shift; [ $# -gt 0 ] && OUT=$1; break ;;
+        -*) usage >&2; exit 2 ;;
+        *) OUT=$1 ;;
+    esac
+    shift
+done
+
+have curl || die "curl not found"
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/scan.XXXXXX") || die "cannot create a temporary directory"
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+if [ "$ACTION" = list ]; then
+    cmd_list
+    exit 0
+fi
+
+# format and output name
+if [ -z "$FORMAT" ]; then
+    case $OUT in
+        *.[Pp][Dd][Ff]) FORMAT=pdf ;;
+        *.[Pp][Nn][Gg]) FORMAT=png ;;
+        *.[Jj][Pp][Gg] | *.[Jj][Pp][Ee][Gg]) FORMAT=jpeg ;;
+        *) FORMAT=pdf ;;
+    esac
+fi
+case $FORMAT in
+    pdf | PDF) FORMAT=pdf; EXT=pdf ;;
+    png | PNG) FORMAT=png; EXT=png ;;
+    jpeg | jpg | JPEG | JPG) FORMAT=jpeg; EXT=jpg ;;
+    *) die "unknown format '$FORMAT' (pdf, png or jpeg)" ;;
+esac
+[ -n "$OUT" ] || OUT="scan-$(date +%Y%m%d-%H%M%S).$EXT"
+case ${OUT##*/} in
+    *.*) ;;
+    *) OUT="$OUT.$EXT" ;;
+esac
+case $OUT in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+[ -d "${OUT%/*}" ] || die "no such directory: ${OUT%/*}"
+[ -e "$OUT" ] && die "$OUT exists already - not overwriting it"
+
+case $RES in '' | *[!0-9]*) die "resolution must be a number" ;; esac
+case $MODE in
+    color | colour) COLOR=RGB24 ;;
+    gray | grey) COLOR=Grayscale8 ;;
+    bw | mono) COLOR=BlackAndWhite1 ;;
+    *) die "unknown mode '$MODE' (color, gray or bw)" ;;
+esac
+case $PAPER in                  # in 1/300 inch
+    a4 | A4) W=2480 H=3508 ;;
+    letter) W=2550 H=3300 ;;
+    legal) W=2550 H=4200 ;;
+    max) W=99999 H=99999 ;;
+    *) die "unknown paper size '$PAPER' (a4, letter, legal or max)" ;;
+esac
+
+# --- scanner and its capabilities -------------------------------------------
+
+pick_scanner
+ORIGIN=$(printf '%s\n' "$BASE" | sed -e 's|^\([A-Za-z]*://[^/]*\).*|\1|')
+load_caps
+
+HAS_PLATEN=0
+HAS_ADF=0
+grep -q '<Platen>' "$TMP/caps" && HAS_PLATEN=1
+grep -q '<Adf>' "$TMP/caps" && HAS_ADF=1
+if [ "$ADF" -eq 0 ] && [ "$HAS_PLATEN" -eq 0 ] && [ "$HAS_ADF" -eq 1 ]; then
+    ADF=1                                        # sheet-fed scanner
+fi
+if [ "$ADF" -eq 1 ]; then
+    [ "$HAS_ADF" -eq 1 ] || die "this scanner has no document feeder"
+    SOURCE=Feeder
+    if [ "$DUPLEX" -eq 1 ]; then
+        grep -q -e '<AdfDuplexInputCaps>' -e '<AdfOption>Duplex<' "$TMP/caps" ||
+            die "this scanner's feeder cannot scan duplex"
+        section "$TMP/caps" AdfDuplexInputCaps >"$TMP/src"
+    fi
+    [ -s "$TMP/src" ] || section "$TMP/caps" AdfSimplexInputCaps >"$TMP/src"
+    [ -s "$TMP/src" ] || section "$TMP/caps" Adf >"$TMP/src"
+else
+    SOURCE=Platen
+    section "$TMP/caps" Platen >"$TMP/src"
+fi
+
+MAXW=$(first MaxWidth <"$TMP/src" | tr -dc '0-9')
+MAXH=$(first MaxHeight <"$TMP/src" | tr -dc '0-9')
+if [ -n "$MAXW" ] && [ "$W" -gt "$MAXW" ]; then W=$MAXW; fi
+if [ -n "$MAXH" ] && [ "$H" -gt "$MAXH" ]; then H=$MAXH; fi
+if [ "$W" -eq 99999 ]; then W=2480; fi
+if [ "$H" -eq 99999 ]; then H=3508; fi
+
+supports() { grep -q "<DocumentFormat[Ext]*>$1<" "$TMP/caps"; }
+
+# what to ask the scanner for, and what to do with it afterwards
+CONVERT=
+case $FORMAT in
+    pdf)
+        if supports application/pdf; then MIME=application/pdf PEXT=pdf
+        else MIME=image/jpeg PEXT=jpg CONVERT=pdf; fi ;;
+    png)
+        if supports image/png; then MIME=image/png PEXT=png
+        else MIME=image/jpeg PEXT=jpg CONVERT=png; fi ;;
+    jpeg) MIME=image/jpeg PEXT=jpg ;;
+esac
+if [ -n "$CONVERT" ]; then
+    CONVERTER=$(converter "$CONVERT") ||
+        die "the scanner cannot deliver $FORMAT itself and no converter is installed (ImageMagick will do)"
+fi
+
+# feeder empty?
+http --max-time 10 "$BASE/ScannerStatus" 2>/dev/null | flat >"$TMP/status"
+STATE=$(first State <"$TMP/status")
+ADFSTATE=$(first AdfState <"$TMP/status")
+if [ "$SOURCE" = Feeder ]; then
+    case $ADFSTATE in
+        *Empty*) die "the document feeder is empty" ;;
+        *Jam* | *Open* | *Mispick*) die "feeder problem: $ADFSTATE" ;;
+    esac
+fi
+case $STATE in '' | Idle) ;; *) note "scanner state: $STATE" ;; esac
+
+# --- start the job ----------------------------------------------------------
+
+ESCLVER=$(first Version <"$TMP/caps")
+{
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+  <pwg:Version>${ESCLVER:-2.0}</pwg:Version>
+  <scan:Intent>Document</scan:Intent>
+  <pwg:ScanRegions>
+    <pwg:ScanRegion>
+      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+      <pwg:XOffset>0</pwg:XOffset>
+      <pwg:YOffset>0</pwg:YOffset>
+      <pwg:Width>$W</pwg:Width>
+      <pwg:Height>$H</pwg:Height>
+    </pwg:ScanRegion>
+  </pwg:ScanRegions>
+  <pwg:InputSource>$SOURCE</pwg:InputSource>
+  <scan:ColorMode>$COLOR</scan:ColorMode>
+  <pwg:DocumentFormat>$MIME</pwg:DocumentFormat>
+  <scan:DocumentFormatExt>$MIME</scan:DocumentFormatExt>
+  <scan:XResolution>$RES</scan:XResolution>
+  <scan:YResolution>$RES</scan:YResolution>
+EOF
+    if [ "$SOURCE" = Feeder ]; then
+        if [ "$DUPLEX" -eq 1 ]; then echo "  <scan:Duplex>true</scan:Duplex>"
+        else echo "  <scan:Duplex>false</scan:Duplex>"; fi
+    fi
+    echo "</scan:ScanSettings>"
+} >"$TMP/job.xml"
+
+CODE=$(http --max-time 60 -D "$TMP/hdr" -o "$TMP/body" -w '%{http_code}' \
+    -X POST -H 'Content-Type: text/xml' --data-binary @"$TMP/job.xml" "$BASE/ScanJobs" 2>"$TMP/err") ||
+    die "cannot reach the scanner: $(head -n 1 "$TMP/err")"
+case $CODE in
+    201) ;;
+    503) die "the scanner is busy (HTTP 503) - try again in a moment" ;;
+    409)
+        note "resolutions offered: $(values XResolution <"$TMP/src" | sort -un | tr '\n' ' ')"
+        note "color modes offered: $(values ColorMode <"$TMP/src" | sort -u | tr '\n' ' ')"
+        die "the scanner rejected these settings (HTTP 409)" ;;
+    *) die "the scanner refused the job (HTTP $CODE)" ;;
+esac
+
+LOC=$(sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' "$TMP/hdr" | tr -d '\r' | tail -n 1)
+[ -n "$LOC" ] || die "the scanner gave no job location"
+case $LOC in
+    http://* | https://*) JOB=$ORIGIN$(printf '%s\n' "$LOC" | sed -e 's|^[A-Za-z]*://[^/]*||') ;;
+    /*) JOB=$ORIGIN$LOC ;;
+    *) JOB=$BASE/ScanJobs/$LOC ;;
+esac
+JOB=${JOB%/}
+
+# --- fetch the pages --------------------------------------------------------
+
+mkdir "$TMP/pages"
+BUSY=0
+while :; do
+    CODE=$(http --max-time 600 -o "$TMP/page" -w '%{http_code}' "$JOB/NextDocument" 2>"$TMP/err") ||
+        die "connection lost: $(head -n 1 "$TMP/err")"
+    case $CODE in
+        200)
+            [ -s "$TMP/page" ] || break
+            NPAGES=$((NPAGES + 1))
+            mv "$TMP/page" "$TMP/pages/$(printf 'page-%03d.%s' "$NPAGES" "$PEXT")"
+            # a scanner may send a PDF page by page, or all pages in one document
+            if [ "$PEXT" = pdf ]; then note "received part $NPAGES"; else note "page $NPAGES"; fi
+            BUSY=0
+            [ "$SOURCE" = Platen ] && break
+            ;;
+        404 | 410) break ;;                      # no more pages
+        503)                                     # still warming up / feeding
+            BUSY=$((BUSY + 1))
+            [ "$BUSY" -le 90 ] || die "the scanner stayed busy"
+            sleep 1
+            ;;
+        *)
+            [ "$NPAGES" -gt 0 ] || die "the scanner delivered nothing (HTTP $CODE)"
+            note "scanner stopped with HTTP $CODE after $NPAGES page(s)"
+            break
+            ;;
+    esac
+done
+[ "$NPAGES" -gt 0 ] || die "the scanner delivered no page"
+
+# --- write the result -------------------------------------------------------
+
+if [ -n "$CONVERT" ]; then
+    for c_in in "$TMP/pages"/page-*."$PEXT"; do
+        convert_page "$CONVERTER" "$CONVERT" "$c_in" "${c_in%.*}.$CONVERT" 2>"$TMP/err" ||
+            die "$CONVERTER could not convert a page: $(head -n 1 "$TMP/err")"
+        rm -f "$c_in"
+    done
+    PEXT=$CONVERT
+fi
+
+set -- "$TMP/pages"/page-*."$PEXT"
+if [ "$FORMAT" = pdf ]; then
+    if [ $# -eq 1 ]; then
+        cp "$1" "$OUT" || die "cannot write $OUT"
+    else
+        merge_pdf "$OUT" "$@" ||
+            die "could not join the pages into one PDF (needs qpdf, poppler-utils or ghostscript)"
+    fi
+    DONE=1
+    if COUNT=$(pdf_pages "$OUT"); then
+        if [ "$COUNT" -eq 1 ]; then echo "$OUT (1 page)"; else echo "$OUT ($COUNT pages)"; fi
+    else
+        echo "$OUT"
+    fi
+elif [ $# -eq 1 ]; then
+    cp "$1" "$OUT" || die "cannot write $OUT"
+    DONE=1
+    echo "$OUT"
+else
+    STEM=${OUT%.*}
+    for f in "$@"; do                            # check first, then write
+        n=${f##*/page-}
+        [ -e "$STEM-${n%.*}.$EXT" ] && die "$STEM-${n%.*}.$EXT exists already - not overwriting it"
+    done
+    for f in "$@"; do
+        n=${f##*/page-}
+        cp "$f" "$STEM-${n%.*}.$EXT" || die "cannot write $STEM-${n%.*}.$EXT"
+        echo "$STEM-${n%.*}.$EXT"
+    done
+    DONE=1
+fi
+exit 0

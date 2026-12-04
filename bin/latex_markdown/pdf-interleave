@@ -1,0 +1,276 @@
+#!/bin/sh
+#
+# pdf-interleave - make one double-sided PDF out of two single-sided scans.
+# Runs on macOS and on Linux (Fedora, Debian, ...).
+#
+#   FRONT.pdf   all front sides, first sheet to last
+#   BACK.pdf    all back sides, last sheet to first (the stack turned over
+#               and fed through the scanner again)
+#
+# The back sides are put into forward order and inserted after their front
+# sides: front 1, back 1, front 2, back 2, ...  The result goes to a new
+# file; the input files are only read, and an existing file is never
+# overwritten.
+#
+# Uses the first of these that is installed:
+#   qpdf, pdftk, poppler-utils (pdfseparate + pdfunite + pdfinfo),
+#   or PDFKit through osascript (built into macOS).
+
+# SPDX-License-Identifier: MIT
+#
+# Copyright (c) 2026 Christian ENGEL
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+VERSION=1.0.0
+PROG=${0##*/}
+set -u
+
+usage() {
+    cat <<EOF
+usage: $PROG [options] FRONT.pdf BACK.pdf [OUTPUT.pdf]
+       $PROG -V | --version
+
+Combine a scan of all front sides and a scan of all back sides into one
+PDF with the pages in reading order.
+
+  FRONT.pdf            front sides, first to last
+  BACK.pdf             back sides, last to first
+  OUTPUT.pdf           new file (default: FRONT-interleaved.pdf)
+
+  -o, --output FILE    same as giving OUTPUT.pdf
+  -n, --no-reverse     the back sides are already in first-to-last order
+  -f, --force          go on although the two files differ in page count
+                       (the surplus pages are appended at the end)
+  -V, --version        print the version and exit with status 1
+  -h, --help           this text
+
+The input files are never changed and an existing OUTPUT.pdf is never
+overwritten.
+EOF
+}
+
+die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+note() { printf '%s\n' "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# --- PDFKit (macOS) ---------------------------------------------------------
+
+jxa_count() {
+    cat >"$TMP/count.js" <<'EOF'
+try { ObjC.import('PDFKit'); } catch (e) {}
+try { ObjC.import('Quartz'); } catch (e) {}
+function run(argv) {
+    var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0]));
+    return String(doc.pageCount);
+}
+EOF
+    osascript -l JavaScript "$TMP/count.js" "$1" 2>"$TMP/err"
+}
+
+# jxa_build OUT FRONT BACK REVERSE(0|1)
+jxa_build() {
+    cat >"$TMP/build.js" <<'EOF'
+try { ObjC.import('PDFKit'); } catch (e) {}
+try { ObjC.import('Quartz'); } catch (e) {}
+function load(path) {
+    var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(path));
+    var n = 0;
+    try { n = doc.pageCount; } catch (e) { n = 0; }
+    if (!n) { throw new Error('cannot read ' + path); }
+    return doc;
+}
+function run(argv) {
+    var front = load(argv[1]), back = load(argv[2]), reverse = (argv[3] === '1');
+    var n = front.pageCount, m = back.pageCount;
+    var out = $.PDFDocument.alloc.init;
+    for (var i = 0; i < Math.max(n, m); i++) {
+        if (i < n) { out.insertPageAtIndex(front.pageAtIndex(i), out.pageCount); }
+        if (i < m) { out.insertPageAtIndex(back.pageAtIndex(reverse ? m - 1 - i : i), out.pageCount); }
+    }
+    if (!out.writeToFile(argv[0])) { throw new Error('cannot write ' + argv[0]); }
+    return String(out.pageCount);
+}
+EOF
+    osascript -l JavaScript "$TMP/build.js" "$@" >/dev/null 2>"$TMP/err"
+}
+
+# --- engines ----------------------------------------------------------------
+
+pick_engine() {
+    if have qpdf; then echo qpdf
+    elif have pdftk; then echo pdftk
+    elif have pdfseparate && have pdfunite && have pdfinfo; then echo poppler
+    elif have osascript; then echo pdfkit
+    else return 1
+    fi
+}
+
+# count ENGINE FILE -> number of pages
+count() {
+    case $1 in
+        qpdf) c_n=$(qpdf --show-npages "$2" 2>"$TMP/err") ;;
+        pdftk) c_n=$(pdftk "$2" dump_data 2>"$TMP/err" | sed -n 's/^NumberOfPages:[[:space:]]*//p') ;;
+        poppler) c_n=$(pdfinfo "$2" 2>"$TMP/err" | sed -n 's/^Pages:[[:space:]]*//p') ;;
+        pdfkit) c_n=$(jxa_count "$2") ;;
+    esac
+    case $c_n in '' | *[!0-9]* | 0) return 1 ;; esac
+    printf '%s\n' "$c_n"
+}
+
+# --- arguments --------------------------------------------------------------
+
+REVERSE=1
+FORCE=0
+FRONT=
+BACK=
+OUT=
+NARGS=0
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        -V | --version) printf '%s %s\n' "$PROG" "$VERSION"; exit 1 ;;
+        -h | --help) usage; exit 0 ;;
+        -n | --no-reverse) REVERSE=0 ;;
+        -f | --force) FORCE=1 ;;
+        -o | --output)
+            [ $# -ge 2 ] || die "option $1 needs a value"
+            OUT=$2
+            shift ;;
+        -?*) usage >&2; exit 2 ;;
+        *)
+            NARGS=$((NARGS + 1))
+            case $NARGS in
+                1) FRONT=$1 ;;
+                2) BACK=$1 ;;
+                3) OUT=$1 ;;
+                *) usage >&2; exit 2 ;;
+            esac ;;
+    esac
+    shift
+done
+if [ -z "$FRONT" ] || [ -z "$BACK" ]; then
+    usage >&2
+    exit 2
+fi
+
+abs() { case $1 in /*) printf '%s\n' "$1" ;; *) printf '%s\n' "$PWD/$1" ;; esac; }
+
+for f in "$FRONT" "$BACK"; do
+    [ -f "$f" ] || die "no such file: $f"
+    [ -r "$f" ] || die "cannot read $f"
+    [ "$(dd if="$f" bs=4 count=1 2>/dev/null)" = "%PDF" ] || die "not a PDF file: $f"
+done
+FRONT=$(abs "$FRONT")
+BACK=$(abs "$BACK")
+[ "$FRONT" -ef "$BACK" ] && die "FRONT and BACK are the same file"
+
+[ -n "$OUT" ] || OUT="${FRONT%.*}-interleaved.pdf"
+OUT=$(abs "$OUT")
+[ -d "${OUT%/*}" ] || die "no such directory: ${OUT%/*}"
+[ -e "$OUT" ] && die "$OUT exists already - not overwriting it"
+
+ENGINE=$(pick_engine) ||
+    die "no PDF tool found - install qpdf (or pdftk, or poppler-utils)"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/pdf-interleave.XXXXXX") || die "cannot create a temporary directory"
+trap 'rm -rf "$TMP"' EXIT
+trap 'exit 130' INT TERM
+
+# --- page counts ------------------------------------------------------------
+
+N=$(count "$ENGINE" "$FRONT") || die "cannot read $FRONT $(head -n 1 "$TMP/err" 2>/dev/null)"
+M=$(count "$ENGINE" "$BACK") || die "cannot read $BACK $(head -n 1 "$TMP/err" 2>/dev/null)"
+
+if [ "$N" -ne "$M" ]; then
+    if [ "$FORCE" -ne 1 ]; then
+        die "page counts differ: $N front, $M back - a sheet may have been skipped or doubled (use -f to combine anyway)"
+    fi
+    note "page counts differ: $N front, $M back - surplus pages go to the end"
+fi
+if [ "$N" -gt "$M" ]; then MAX=$N; else MAX=$M; fi
+
+# --- build ------------------------------------------------------------------
+
+RESULT="$TMP/out.pdf"
+case $ENGINE in
+    qpdf)
+        set --
+        i=1
+        while [ "$i" -le "$MAX" ]; do
+            if [ "$i" -le "$N" ]; then set -- "$@" "$FRONT" "$i"; fi
+            if [ "$i" -le "$M" ]; then
+                if [ "$REVERSE" -eq 1 ]; then j=$((M - i + 1)); else j=$i; fi
+                set -- "$@" "$BACK" "$j"
+            fi
+            i=$((i + 1))
+        done
+        qpdf --empty --pages "$@" -- "$RESULT" 2>"$TMP/err"
+        rc=$?
+        # 3 = finished with warnings
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then die "qpdf failed: $(head -n 1 "$TMP/err")"; fi
+        ;;
+    pdftk)
+        set --
+        i=1
+        while [ "$i" -le "$MAX" ]; do
+            if [ "$i" -le "$N" ]; then set -- "$@" "A$i"; fi
+            if [ "$i" -le "$M" ]; then
+                if [ "$REVERSE" -eq 1 ]; then j=$((M - i + 1)); else j=$i; fi
+                set -- "$@" "B$j"
+            fi
+            i=$((i + 1))
+        done
+        pdftk A="$FRONT" B="$BACK" cat "$@" output "$RESULT" 2>"$TMP/err" ||
+            die "pdftk failed: $(head -n 1 "$TMP/err")"
+        ;;
+    poppler)
+        pdfseparate "$FRONT" "$TMP/f-%d.pdf" 2>"$TMP/err" || die "pdfseparate failed: $(head -n 1 "$TMP/err")"
+        pdfseparate "$BACK" "$TMP/b-%d.pdf" 2>"$TMP/err" || die "pdfseparate failed: $(head -n 1 "$TMP/err")"
+        set --
+        i=1
+        while [ "$i" -le "$MAX" ]; do
+            if [ "$i" -le "$N" ]; then set -- "$@" "$TMP/f-$i.pdf"; fi
+            if [ "$i" -le "$M" ]; then
+                if [ "$REVERSE" -eq 1 ]; then j=$((M - i + 1)); else j=$i; fi
+                set -- "$@" "$TMP/b-$j.pdf"
+            fi
+            i=$((i + 1))
+        done
+        pdfunite "$@" "$RESULT" 2>"$TMP/err" || die "pdfunite failed: $(head -n 1 "$TMP/err")"
+        ;;
+    pdfkit)
+        jxa_build "$RESULT" "$FRONT" "$BACK" "$REVERSE" ||
+            die "PDFKit failed: $(head -n 1 "$TMP/err")"
+        ;;
+esac
+[ -s "$RESULT" ] || die "$ENGINE produced no output"
+
+# check before anything is written next to the user's files
+TOTAL=$(count "$ENGINE" "$RESULT") || die "the combined PDF cannot be read back - nothing written"
+[ "$TOTAL" -eq $((N + M)) ] ||
+    die "the combined PDF has $TOTAL pages instead of $((N + M)) - nothing written"
+
+# noclobber: fails rather than overwrite, even if OUT appeared meanwhile
+if ! (set -C; cat "$RESULT" >"$OUT") 2>/dev/null; then
+    die "cannot write $OUT (or it exists already)"
+fi
+
+echo "$OUT ($TOTAL pages: $N front + $M back, via $ENGINE)"
+exit 0
