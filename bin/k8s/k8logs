@@ -33,16 +33,6 @@ function loadLibs() {
     source "$bashLib"
 }
 
-function reverse() {
-  if [ "$TERM" = "xterm" ] || [ "$TERM" = "vt100" ] || [ "$TERM" = "xterm-256color" ] || [ "$TERM" = "screen" ] ; then
-      tput smso ; echo "$@" ; tput rmso
-  else
-    echo "$@"
-  fi
-}
-function error()        { reverse 'ERROR:'"$@" 1>&2;  return 0; }
-function errorExit()    { EXITCODE="$1" ; shift; error "$*" ; exit "$EXITCODE"; }
-
 function usage()
 {
     1>&2 cat <<HERE

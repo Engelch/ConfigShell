@@ -17,9 +17,12 @@
 # - Debian/Ubuntu
 # - Fedora/RHEL
 
-function err()          { echo "$*" 1>&2; return 0; }
-function warning()      { err "WARNING:$*" ; return 0; }                                  # depends on err
-function errorExit()    { EXITCODE=$1 ; shift; err "ERROR:$*" ; exit "${EXITCODE}"; }    # depends on err
+# ConfigShell bashlib provides debug*, err*, error*, errorExit, exitIf*, tempFile, ...
+bashLib="/opt/ConfigShell/lib/bashlib.sh"
+[ ! -f "$bashLib" ] && 1>&2 echo "bash-library $bashLib not found" && exit 127
+# shellcheck source=/opt/ConfigShell/lib/bashlib.sh
+source "$bashLib"
+
 
 declare -r version=0.5.0
 _uname=$(uname)

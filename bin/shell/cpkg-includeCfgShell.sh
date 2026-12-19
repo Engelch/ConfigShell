@@ -1,19 +1,11 @@
 #!/usr/bin/env bash
 
-function warning()      { echo 'WARNING:'"$*" 1>&2;           return 0; }
-function error()        { echo 'ERROR:'"$@" 1>&2;  return 0; }
-function errorExit()    { EXITCODE="$1" ; shift; error "$*" ; exit "$EXITCODE"; }
-function err()          { echo "$*" 1>&2; }                 # just write to stderr
-function err4()         { echo '   ' "$*" 1>&2; }           # just write to stderr
-function err8()         { echo '       ' "$*" 1>&2; }       # just write to stderr
+# ConfigShell bashlib provides debug*, err*, error*, errorExit, exitIf*, tempFile, ...
+bashLib="/opt/ConfigShell/lib/bashlib.sh"
+[ ! -f "$bashLib" ] && 1>&2 echo "bash-library $bashLib not found" && exit 127
+# shellcheck source=/opt/ConfigShell/lib/bashlib.sh
+source "$bashLib"
 
-export DebugFlag=${DebugFlag:-FALSE}
-function debugSet()             { DebugFlag="TRUE"; return 0; }
-function debugUnset()           { DebugFlag=; return 0; }
-function debugExecIfDebug()     { [ "$DebugFlag" = TRUE ] && "$*"; return 0; }
-function debug()                { [ "$DebugFlag" = TRUE ] && echo 'DEBUG:'"$*" 1>&2 ; return 0; }
-function debug4()               { [ "$DebugFlag" = TRUE ] && echo 'DEBUG:    ' "$*" 1>&2 ; return 0; }
-function debug8()               { [ "$DebugFlag" = TRUE ] && echo 'DEBUG:        ' "$*" 1>&2 ; return 0; }
 
 set -u 
 readonly _appVersion="cpkg-includeCfgShell.sh v0.1.1"

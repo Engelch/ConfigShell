@@ -21,24 +21,14 @@
 
 VERSION=2.4.0
 
-function err()          { echo $* 1>&2; } # write to stderr
-function err4()          { echo '    '$* 1>&2; } # write to stderr
-function err8()          { echo '        '$* 1>&2; } # write to stderr
-
-function debugSet()             { DebugFlag=TRUE; return 0; }
-function debugUnset()           { DebugFlag=; return 0; }
-function debugExecIfDebug()     { [ "$DebugFlag" == TRUE ] && $*; }
-function debug()                { [ "$DebugFlag" == TRUE ] && err 'DEBUG:' $* 1>&2 ; return 0; }
+# ConfigShell bashlib provides debug*, err*, error*, errorExit, exitIf*, tempFile, ...
+bashLib="/opt/ConfigShell/lib/bashlib.sh"
+[ ! -f "$bashLib" ] && 1>&2 echo "bash-library $bashLib not found" && exit 127
+# shellcheck source=/opt/ConfigShell/lib/bashlib.sh
+source "$bashLib"
 
 function verboseSet()             { VerboseFlag=TRUE; return 0; }
 function verbose()                { [ "$VerboseFlag" == TRUE ] && echo $* ; return 0; }
-
-function exitIfBinariesNotFound()       { for file in $@; do [ $(command -v "$file") ] || errorExit 253 binary not found: $file; done }
-function exitIfPlainFilesNotExisting()  { for file in $*; do [ ! -f $file ] && errorExit 254 'plain file not found:'$file 1>&2; done }
-function exitIfFilesNotExisting()       { for file in $*; do [ ! -e $file ] && errorExit 255 'file not found:'$file 1>&2; done }
-function exitIfDirsNotExisting()        { for dir in $*; do [ ! -d $dir ] && errorExit 252 "$APP:ERROR:directory not found:"$dir; done }
-
-function errorExit()    { EXITCODE=$1 ; shift; error $* ; exit $EXITCODE; }
 
 ################################################################################
 

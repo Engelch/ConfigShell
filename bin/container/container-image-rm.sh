@@ -1,15 +1,11 @@
 #!/usr/bin/env bash
 
-function err() {
-  1>&2 echo $*
-}
+# ConfigShell bashlib provides debug*, err*, error*, errorExit, exitIf*, tempFile, ...
+bashLib="/opt/ConfigShell/lib/bashlib.sh"
+[ ! -f "$bashLib" ] && 1>&2 echo "bash-library $bashLib not found" && exit 127
+# shellcheck source=/opt/ConfigShell/lib/bashlib.sh
+source "$bashLib"
 
-function errorExit() {
-  val=$1
-  shift
-  err 'ERROR:'$*
-  exit $val
-}
 
 function usage() {
     err $(basename $0) '<<image-name>>...'

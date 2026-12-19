@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -u
 
-export DebugFlag=${DebugFlag:-FALSE}
-function debugSet()             { DebugFlag="TRUE"; return 0; }
-function debug()                { [ "$DebugFlag" = TRUE ] && echo 'DEBUG:'"$*" 1>&2 ; return 0; }
+# ConfigShell bashlib provides debug*, err*, error*, errorExit, exitIf*, tempFile, ...
+bashLib="/opt/ConfigShell/lib/bashlib.sh"
+[ ! -f "$bashLib" ] && 1>&2 echo "bash-library $bashLib not found" && exit 127
+# shellcheck source=/opt/ConfigShell/lib/bashlib.sh
+source "$bashLib"
+
 
 # REQU:
 #  - OSX requires gnu getopt, else error

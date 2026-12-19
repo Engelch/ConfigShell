@@ -1,9 +1,11 @@
 #!/usr/bin/env -S bash --norc --noprofile
-#
 
-export DebugFlag=${DebugFlag:-FALSE}
-function debugSet()             { DebugFlag="TRUE"; return 0; }
-function debug()                { [ "$DebugFlag" = TRUE ] && echo 'DEBUG:'"$*" 1>&2 ; return 0; }
+# ConfigShell bashlib provides debug*, err*, error*, errorExit, exitIf*, tempFile, ...
+bashLib="/opt/ConfigShell/lib/bashlib.sh"
+[ ! -f "$bashLib" ] && 1>&2 echo "bash-library $bashLib not found" && exit 127
+# shellcheck source=/opt/ConfigShell/lib/bashlib.sh
+source "$bashLib"
+
 
 [ "$1" = '-D' ] && shift && debugSet
 [ "$1" = '--debug' ] && shift && debugSet
