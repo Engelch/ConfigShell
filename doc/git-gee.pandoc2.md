@@ -25,7 +25,7 @@ header-includes:
 
 It is part of [ConfigShell](https://github.com/engelch/ConfigShell) (`bin/git/gee`, reachable as `git gee`, `git-gee`, or `gee`) and is licensed under the MIT license.
 
-This document describes `git gee` version **3.6.0**.
+This document describes `git gee` version **3.6.1**.
 
 ## Why git gee
 
@@ -301,7 +301,7 @@ Prints `git gee enabled` and exits 0 if the current repository has been initiali
 
 ### `version` / `ver`
 
-Prints the version (e.g. `3.6.0`) and exits 0. `git gee -V` does the same but exits with 3.
+Prints the version (e.g. `3.6.1`) and exits 0. `git gee -V` does the same but exits with 3.
 
 ### `help` / `h`
 
@@ -319,11 +319,11 @@ To commit anyway (e.g. an unrelated file while a secret is still being edited), 
 
 ### Version alignment
 
-The hook carries a header `# gee:version:3.6.0`. Every `list`, `status`, `encrypt`, `decrypt`, and `doctor` call compares that against the running `git gee` version and refuses to continue on mismatch:
+The hook carries a header `# gee:version:3.6.1`. Every `list`, `status`, `encrypt`, `decrypt`, and `doctor` call compares that against the running `git gee` version and refuses to continue on mismatch:
 
 ```
 pre-commit hook version is: 3.3.1
-git gee version is: 3.6.0
+git gee version is: 3.6.1
 Please align
 ```
 

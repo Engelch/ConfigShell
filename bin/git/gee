@@ -6,6 +6,10 @@
 # DESCRIPTION: <see usage function below>
 #
 # CHANGELOG:
+# 3.6.1 (2026-12-19)
+# - ansible-vault call runs with PYTHONWARNINGS+="ignore:DSA is deprecated" to hide the
+#   cryptography>=51 DSA deprecation warning that ansible-core prints on import.
+#   Drop this once ansible-core PR 88033 (lazy DSA import) has shipped.
 # 3.5
 # - git gee -V working now
 # 3.4
@@ -55,7 +59,7 @@
 # shellcheck disable=SC2155
 readonly _app=$(basename "${0}")
 readonly _appDir=$(dirname "$(readlink -f "${0}")")
-readonly _appVersion="3.6.0" # ALSO CHANGE THE PRECOMMIT FILE TO CONTAIN THE SAME VERSION NUMBER
+readonly _appVersion="3.6.1" # ALSO CHANGE THE PRECOMMIT FILE TO CONTAIN THE SAME VERSION NUMBER
 export DebugFlag=${DebugFlag:-FALSE}
 export VerboseFlag=''
 set -u
@@ -402,7 +406,7 @@ function createPreCommit() {
     # single-quotes around ENDINIT prevents evaluation of vars inside here document
     cat >|.git/hooks/pre-commit <<'ENDINIT'
 #!/usr/bin/env bash
-# gee:version:3.6.0
+# gee:version:3.6.1
 # --- debug: Conditional debugging. All commands begin w/ debug.
 function debugSet() {
     DebugFlag=TRUE
@@ -493,7 +497,9 @@ function endecryptFile2() {
     trap "/bin/rm -f \"$TMP1\" &>/dev/null" EXIT # create temporary file so that destination never holds file in unencrypted way
     /bin/cp -f "$_src" "$TMP1" || errorExit 65 "error creating temporary file"
     echo -n "Processing file $_src ->" # as ansible-vault always creates output, let's look it nice
-    ansible-vault "$_mode" --vault-password-file "$_pw" "$TMP1" || errorExit 66 "encrypting file $TMP1"
+    # filter only the cryptography DSA deprecation (see CHANGELOG 3.6.1); keep any existing filters
+    PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}ignore:DSA is deprecated" \
+        ansible-vault "$_mode" --vault-password-file "$_pw" "$TMP1" || errorExit 66 "encrypting file $TMP1"
     /bin/mv -f "$TMP1" "$_dest" || errorExit 67 "moving encrypted file $TMP1 back"
     return 0
 }
